@@ -114,8 +114,8 @@
     try { await YFVault.save(state.data); } catch (e) { toast(`Save error: ${e.message}`, "err"); }
   }
   function closeModal() { $("modal-root").innerHTML = ""; }
-  function openModal(title, body, foot = "", onMount) {
-    $("modal-root").innerHTML = `<div class="modal-bg" id="mbg"><div class="modal" role="dialog" aria-modal="true"><div class="modal-head"><h3 class="modal-title">${esc(title)}</h3><button class="btn btn-ghost btn-icon" id="mx" aria-label="Close">✕</button></div><div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ""}</div></div>`;
+  function openModal(title, body, foot = "", onMount, size = "") {
+    $("modal-root").innerHTML = `<div class="modal-bg" id="mbg"><div class="modal ${size}" role="dialog" aria-modal="true"><div class="modal-head"><h3 class="modal-title">${esc(title)}</h3><button class="btn btn-ghost btn-icon" id="mx" aria-label="Close">✕</button></div><div class="modal-body">${body}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ""}</div></div>`;
     $("mx").onclick = closeModal;
     $("mbg").addEventListener("mousedown", (e) => { if (e.target.id === "mbg") closeModal(); });
     if (onMount) onMount($("modal-root"), closeModal);
@@ -366,12 +366,15 @@
       return `<tr style="${state.selectedIds.has(t.id) ? "background:var(--primary-soft);" : ""}">
         <td style="width:34px;"><input type="checkbox" data-sel="${t.id}" ${state.selectedIds.has(t.id) ? "checked" : ""} /></td>
         <td class="fs-xs muted" style="white-space:nowrap;">${fmtDate(t.date)}</td>
-        <td><div class="fw-600">${esc(t.note || t.category)}</div><div class="fs-xs muted">${esc(t.category || "")}</div></td>
+        <td data-edit="${t.id}" style="cursor:pointer;" title="Tap to edit"><div class="fw-600">${esc(t.note || t.category)}</div><div class="fs-xs muted">${esc(t.category || "")}</div></td>
         <td><span class="badge ${badge}">${lbl}</span></td>
         <td class="fs-xs">${esc(to ? `${acc} → ${to}` : acc)}</td>
         <td class="text-right">${inC}</td>
         <td class="text-right">${outC}</td>
-        <td class="text-right"><button class="btn btn-ghost btn-sm text-out" data-del="${t.id}">✕</button></td>
+        <td class="text-right" style="white-space:nowrap;">
+          <button class="btn btn-ghost btn-sm" data-edit="${t.id}" title="Edit entry" aria-label="Edit">✎</button>
+          <button class="btn btn-ghost btn-sm text-out" data-del="${t.id}" title="Delete entry" aria-label="Delete">✕</button>
+        </td>
       </tr>`;
     }).join("");
 
@@ -492,6 +495,11 @@
           </div>
           <div class="field"><label>Safety Buffer (₹)</label><input id="s-buf" type="number" class="input" value="${esc(s.savingBuffer ?? 1500)}" /></div>
           <div class="field"><label>Categories (comma separated)</label><input id="s-cats" class="input" value="${esc(cats().join(", "))}" /></div>
+          <div class="flex gap-2 flex-wrap mt-1">
+            <button class="btn btn-sm" id="s-health">Run Health Check</button>
+            <button class="btn btn-sm" id="s-test-sms">Test SMS Parser (6 Cases)</button>
+          </div>
+          <div id="s-diag-box"></div>
         </div></div>
         <div class="card"><div class="card-head"><h3 class="card-title">Backup &amp; iPhone ↔ Laptop Sync</h3></div><div class="card-body flex-col gap-2">
           <div class="field"><label>Optional Sync Server URL</label><input id="s-url" class="input" placeholder="http://localhost:8000" value="${esc(s.backendUrl || "")}" /></div>
@@ -542,8 +550,18 @@
         state.data.transactions = state.data.transactions.filter((x) => !state.selectedIds.has(x.id));
         state.selectedIds.clear(); await persist(); render(); toast(`Deleted ${n} entries.`, "ok");
       });
+      z.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openEditEntryModal(b.dataset.edit));
       z.querySelectorAll("[data-del]").forEach((b) => b.onclick = async () => {
-        state.selectedIds.delete(b.dataset.del); state.data.transactions = state.data.transactions.filter((x) => x.id !== b.dataset.del);
+        const tx = state.data.transactions.find((x) => x.id === b.dataset.del);
+        if (tx && tx.ledgerItemId) {
+          const item = state.data.ledgerItems.find((i) => i.id === tx.ledgerItemId);
+          if (item) {
+            item.settledAmount = Math.max(0, Number(item.settledAmount || 0) - Number(tx.amount || 0));
+            item.settled = item.settledAmount >= Number(item.amount) - 0.01;
+          }
+        }
+        state.selectedIds.delete(b.dataset.del);
+        state.data.transactions = state.data.transactions.filter((x) => x.id !== b.dataset.del);
         await persist(); render();
       });
       z.querySelector("#e-clear")?.addEventListener("click", () => { state.search = ""; state.typeFilter = "all"; state.accFilter = "all"; render(); });
@@ -584,6 +602,20 @@
     root.querySelector("#s-idle")?.addEventListener("change", async (e) => { state.data.settings.idleMin = Number(e.target.value); await persist(); resetIdle(); });
     root.querySelector("#s-buf")?.addEventListener("change", async (e) => { state.data.settings.savingBuffer = Number(e.target.value) || 0; await persist(); });
     root.querySelector("#s-cats")?.addEventListener("change", async (e) => { state.data.categories = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); await persist(); toast("Categories saved!", "ok"); });
+    root.querySelector("#s-health")?.addEventListener("click", () => {
+      const hr = YFEngine.runHealthCheck(state.data);
+      const box = root.querySelector("#s-diag-box"); if (!box) return;
+      box.innerHTML = `<div class="banner ${hr.ok ? "in" : "warn"}" style="margin:6px 0 0;"><span class="fs-xs">${hr.ok ? "✓ Health Check passed! Zero orphans or settlement mismatches." : hr.issues.map(esc).join(" · ")}</span></div>`;
+    });
+    root.querySelector("#s-test-sms")?.addEventListener("click", () => {
+      const res = YFEngine.runParserSelfTest();
+      const okAll = res.every((r) => r.passed);
+      const box = root.querySelector("#s-diag-box"); if (!box) return;
+      box.innerHTML = `<div class="banner ${okAll ? "in" : "out"}" style="margin:6px 0 0;flex-direction:column;align-items:flex-start;gap:4px;">
+        <b class="fs-xs">${okAll ? "✓ All 6 SMS parser tests passed!" : "✕ Some parser tests failed"}</b>
+        ${res.map((r) => `<div class="fs-xs">${r.passed ? "✓" : "✕"} ${esc(r.name)} → <b>${r.got === "in" ? "Money In" : "Money Out"}</b> (${esc(r.reason)})</div>`).join("")}
+      </div>`;
+    });
     root.querySelector("#s-url")?.addEventListener("change", async (e) => { const u = e.target.value.trim().replace(/\/$/, ""); state.data.settings.backendUrl = u; localStorage.setItem("yf_backend_url", u); await persist(); });
     root.querySelector("#s-push")?.addEventListener("click", syncPush);
     root.querySelector("#s-pull")?.addEventListener("click", syncPull);
@@ -593,22 +625,187 @@
     root.querySelector("#s-lo")?.addEventListener("click", openLogoutModal);
   }
 
+  function openEditEntryModal(txId) {
+    const tx = state.data.transactions.find((x) => x.id === txId);
+    if (!tx) return;
+    const accs = state.data.accounts;
+    const isSettle = tx.type === "rec_settle" || tx.type === "pay_settle";
+    openModal("Edit Entry", `
+      <div class="row-2">
+        <div class="field"><label for="ed-amt">Amount (₹)</label><input id="ed-amt" type="number" inputmode="decimal" step="0.01" min="0.01" class="input tabular fw-700" value="${esc(tx.amount)}" /></div>
+        <div class="field"><label for="ed-type">Type</label><select id="ed-type" class="select">
+          <option value="out" ${tx.type === "out" ? "selected" : ""}>Money Out</option>
+          <option value="in" ${tx.type === "in" ? "selected" : ""}>Money In</option>
+          <option value="transfer" ${tx.type === "transfer" ? "selected" : ""}>Transfer</option>
+          ${isSettle ? `<option value="rec_settle" ${tx.type === "rec_settle" ? "selected" : ""}>Receivable Settled (In)</option><option value="pay_settle" ${tx.type === "pay_settle" ? "selected" : ""}>Payable Settled (Out)</option>` : ""}
+          <option value="receivable">Move to Receivable</option>
+          <option value="payable">Move to Payable</option>
+        </select></div>
+      </div>
+      <div class="row-2">
+        <div class="field"><label for="ed-date">Date</label><input id="ed-date" type="date" class="input" value="${esc(tx.date || YFEngine.todayISO())}" />
+          <div class="chip-row">
+            <button type="button" class="chip" data-edchip="${YFEngine.todayISO()}">Today</button>
+            <button type="button" class="chip" data-edchip="${YFEngine.yesterdayISO()}">Yesterday</button>
+          </div>
+        </div>
+        <div class="field" id="ed-acc-wrap"><label for="ed-acc">Account</label><select id="ed-acc" class="select">${accs.map((a) => `<option value="${a.id}" ${a.id === tx.accountId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></div>
+      </div>
+      <div class="field ${tx.type === "transfer" ? "" : "hidden"}" id="ed-to-wrap"><label for="ed-to">To Account</label><select id="ed-to" class="select">${accs.map((a) => `<option value="${a.id}" ${a.id === tx.toAccountId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select></div>
+      <div class="field" id="ed-cat-wrap"><label for="ed-cat">Category</label><select id="ed-cat" class="select">${[...new Set([...cats(), tx.category || "Other"])].map((c) => `<option value="${esc(c)}" ${c === tx.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
+      <div class="field"><label for="ed-note">Note / Person</label><input id="ed-note" class="input" value="${esc(tx.note || "")}" /></div>`,
+      `<button class="btn" id="ed-cancel">Cancel</button><button class="btn btn-primary" id="ed-save">Save Changes</button>`,
+      (r, close) => {
+        const typeEl = r.querySelector("#ed-type");
+        const sync = () => {
+          const t = typeEl.value;
+          const isP = t === "receivable" || t === "payable";
+          r.querySelector("#ed-to-wrap").classList.toggle("hidden", t !== "transfer");
+          r.querySelector("#ed-acc-wrap").classList.toggle("hidden", isP);
+          r.querySelector("#ed-cat-wrap").classList.toggle("hidden", t === "transfer" || isP);
+        };
+        sync();
+        typeEl.onchange = sync;
+        r.querySelectorAll("[data-edchip]").forEach((ch) => ch.onclick = () => { r.querySelector("#ed-date").value = ch.dataset.edchip; });
+        r.querySelector("#ed-cancel").onclick = close;
+
+        r.querySelector("#ed-save").onclick = async () => {
+          const amount = Number(r.querySelector("#ed-amt").value);
+          if (!amount || amount <= 0) { toast("Enter a valid positive amount.", "warn"); return; }
+          const newType = typeEl.value;
+          const date = r.querySelector("#ed-date").value || YFEngine.todayISO();
+          const note = r.querySelector("#ed-note").value.trim();
+
+          // Atomic rollback if this entry previously settled a Receivable/Payable
+          if (tx.ledgerItemId) {
+            const oldItem = state.data.ledgerItems.find((i) => i.id === tx.ledgerItemId);
+            if (oldItem) {
+              const oldAmt = Number(tx.amount) || 0;
+              oldItem.settledAmount = Math.max(0, Number(oldItem.settledAmount || 0) - oldAmt);
+              if (newType === tx.type) {
+                oldItem.settledAmount = Math.min(Number(oldItem.amount), oldItem.settledAmount + amount);
+              }
+              oldItem.settled = oldItem.settledAmount >= Number(oldItem.amount) - 0.01;
+            }
+          }
+
+          if (newType === "receivable" || newType === "payable") {
+            state.data.transactions = state.data.transactions.filter((x) => x.id !== tx.id);
+            state.data.ledgerItems.push({ id: uid("l"), kind: newType, name: note || "Person", amount, settledAmount: 0, date, dueDate: "", note: "", settled: false });
+          } else {
+            const accountId = r.querySelector("#ed-acc").value;
+            const toAccountId = newType === "transfer" ? r.querySelector("#ed-to").value : "";
+            if (newType === "transfer" && accountId === toAccountId) { toast("Pick two different accounts.", "warn"); return; }
+            tx.amount = amount;
+            tx.type = newType;
+            tx.date = date;
+            tx.accountId = accountId;
+            tx.toAccountId = toAccountId;
+            tx.category = newType === "transfer" ? "Other" : r.querySelector("#ed-cat").value;
+            tx.note = note || tx.category;
+            if (newType !== "rec_settle" && newType !== "pay_settle") delete tx.ledgerItemId;
+          }
+
+          await persist(); close(); render();
+          toast("Entry updated & balances recalculated!", "ok");
+        };
+      });
+  }
+
+  function openBulkPreviewModal(items, sourceLabel = "Bulk Import") {
+    if (!items.length) { toast("No valid entries found to preview.", "warn"); return; }
+    const renderBody = () => {
+      const checked = items.filter((x) => x.selected);
+      const dups = items.filter((x) => x.isDup).length;
+      const sumIn = checked.filter((x) => x.type === "in").reduce((s, x) => s + Number(x.amount || 0), 0);
+      const sumOut = checked.filter((x) => x.type === "out").reduce((s, x) => s + Number(x.amount || 0), 0);
+      return `
+        <div class="banner in" style="margin:0;">
+          <span class="fs-sm"><b>${esc(sourceLabel)}:</b> ${items.length} found · <b>${checked.length}</b> selected · <b>${dups}</b> duplicate(s)</span>
+          <span class="fs-xs"><span class="amt-in">↓ In: ${inr(sumIn)}</span> · <span class="amt-out">↑ Out: ${inr(sumOut)}</span></span>
+        </div>
+        <div class="flex gap-2 flex-wrap">
+          <button class="btn btn-sm" id="bp-all">Select All</button>
+          <button class="btn btn-sm" id="bp-nodup">Deselect Duplicates</button>
+        </div>
+        <div class="table-wrap" style="max-height:320px;overflow:auto;"><table>
+          <thead><tr><th></th><th>Date</th><th>Note</th><th>Type</th><th>Account</th><th>Category</th><th class="text-right" style="color:var(--green);">Money In</th><th class="text-right" style="color:var(--red);">Money Out</th></tr></thead>
+          <tbody>${items.map((it, i) => `<tr style="${it.isDup ? "opacity:.65;" : (it.warn ? "background:var(--yellow-soft);" : "")}">
+            <td><input type="checkbox" data-bpchk="${i}" ${it.selected ? "checked" : ""} /></td>
+            <td class="fs-xs" style="white-space:nowrap;">${esc(it.date)}</td>
+            <td><div class="fw-600">${esc(it.note)} ${it.isDup ? `<span class="badge badge-warn">Dup</span>` : ""} ${it.warn ? `<span class="badge badge-warn">Check</span>` : ""}</div><div class="fs-xs muted">${esc(it.reason || "")}</div></td>
+            <td><select class="select" style="min-height:34px;padding:3px 26px 3px 8px;font-size:12.5px;" data-bptype="${i}">
+              <option value="out" ${it.type === "out" ? "selected" : ""}>Money Out</option>
+              <option value="in" ${it.type === "in" ? "selected" : ""}>Money In</option>
+              <option value="transfer" ${it.type === "transfer" ? "selected" : ""}>Transfer</option>
+            </select></td>
+            <td><select class="select" style="min-height:34px;padding:3px 26px 3px 8px;font-size:12.5px;" data-bpacc="${i}">
+              ${state.c.activeAccounts.map((a) => `<option value="${a.id}" ${a.id === it.accountId ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
+            </select></td>
+            <td><select class="select" style="min-height:34px;padding:3px 26px 3px 8px;font-size:12.5px;" data-bpcat="${i}">
+              ${cats().map((c) => `<option value="${esc(c)}" ${c === it.category ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            </select></td>
+            <td class="text-right">${it.type === "in" ? `<span class="amt-in">↓ ${inr(it.amount)}</span>` : `<span class="amt-dash">—</span>`}</td>
+            <td class="text-right">${it.type === "transfer" ? `<span class="badge badge-xfer">⇄ ${inr(it.amount)}</span>` : (it.type === "out" ? `<span class="amt-out">↑ ${inr(it.amount)}</span>` : `<span class="amt-dash">—</span>`)}</td>
+          </tr>`).join("")}</tbody>
+        </table></div>`;
+    };
+
+    const mount = (r, close) => {
+      const redraw = () => {
+        r.querySelector(".modal-body").innerHTML = renderBody();
+        const cnt = items.filter((x) => x.selected).length;
+        r.querySelector("#bp-save").textContent = `Confirm & Import ${cnt} ${cnt === 1 ? "Entry" : "Entries"}`;
+        r.querySelector("#bp-all").onclick = () => { items.forEach((x) => { x.selected = true; }); redraw(); };
+        r.querySelector("#bp-nodup").onclick = () => { items.forEach((x) => { if (x.isDup) x.selected = false; }); redraw(); };
+        r.querySelectorAll("[data-bpchk]").forEach((cb) => cb.onchange = () => { items[Number(cb.dataset.bpchk)].selected = cb.checked; redraw(); });
+        r.querySelectorAll("[data-bptype]").forEach((el) => el.onchange = () => { items[Number(el.dataset.bptype)].type = el.value; items[Number(el.dataset.bptype)].warn = false; redraw(); });
+        r.querySelectorAll("[data-bpacc]").forEach((el) => el.onchange = () => { items[Number(el.dataset.bpacc)].accountId = el.value; });
+        r.querySelectorAll("[data-bpcat]").forEach((el) => el.onchange = () => { items[Number(el.dataset.bpcat)].category = el.value; });
+      };
+      redraw();
+      r.querySelector("#bp-cancel").onclick = close;
+      r.querySelector("#bp-save").onclick = async () => {
+        const picked = items.filter((x) => x.selected);
+        if (!picked.length) { toast("Select at least 1 entry to import.", "warn"); return; }
+        const fallbackAcc = state.c.activeAccounts[0]?.id || "";
+        for (const it of picked) {
+          state.data.transactions.unshift({
+            id: uid("t"), date: it.date, type: it.type, amount: it.amount,
+            accountId: it.accountId || fallbackAcc,
+            category: it.type === "transfer" ? "Other" : it.category,
+            note: it.note
+          });
+        }
+        await persist(); close(); go("entries");
+        toast(`Imported ${picked.length} entries (${items.length - picked.length} skipped).`, "ok", 4000);
+      };
+    };
+
+    openModal("Preview & Confirm Import", "", `<button class="btn" id="bp-cancel">Cancel</button><button class="btn btn-primary" id="bp-save">Confirm &amp; Import</button>`, mount, "lg");
+  }
+
   function openBulkModal() {
     openModal("Bulk SMS / CSV Import", `
-      <div class="fs-xs muted">Paste bank SMS alerts (auto-detects Money In / Out &amp; skips duplicates) or upload a real <b>.csv</b> file.</div>
-      <textarea class="textarea" id="bk-in" placeholder="Rs.450 debited at Zomato on 24-12-2026&#10;Rs.5,000 credited from Family on 24-12-2026"></textarea>
-      <div class="flex gap-2"><button class="btn btn-primary btn-sm" id="bk-parse">Import Pasted Alerts</button><button class="btn btn-sm" id="bk-csv">Upload .csv</button></div>`,
+      <div class="fs-xs muted">Paste bank SMS alerts or upload a <b>.csv</b> file. You will always see a <b>Preview &amp; Confirm</b> screen before anything is saved.</div>
+      <textarea class="textarea" id="bk-in" placeholder="A/c XX123 debited for Rs 450 at Zomato on 26-12-2026&#10;Rs.5,000 credited to A/c XX123 from Family on 26-12-2026"></textarea>
+      <div class="flex gap-2 flex-wrap">
+        <button class="btn btn-primary btn-sm" id="bk-parse">Preview Pasted Alerts</button>
+        <button class="btn btn-sm" id="bk-csv">Upload .csv</button>
+        <button class="btn btn-ghost btn-sm" id="bk-sample">Fill Sample SMS</button>
+      </div>`,
       `<button class="btn" id="bk-x">Close</button>`,
       (r, close) => {
         r.querySelector("#bk-x").onclick = close;
+        r.querySelector("#bk-sample").onclick = () => {
+          r.querySelector("#bk-in").value = "A/c XX123 debited for Rs 450.00; UPI Ref 612345 to Zomato on 26-12-2026\n\nYour A/c XX123 debited by INR 1,200.00 and merchant credited via UPI\n\nDear Customer, Rs.12,000.00 credited to A/c XX123 from Family on 20-12-2026\n\nINR 349.00 refund credited to your bank A/c XX123";
+        };
         r.querySelector("#bk-csv").onclick = () => { close(); $("import-csv-file").click(); };
-        r.querySelector("#bk-parse").onclick = async () => {
+        r.querySelector("#bk-parse").onclick = () => {
           const ex = new Set(state.data.transactions.map((t) => YFEngine.fingerprint(t)));
           const items = YFEngine.parseBulkSMS(r.querySelector("#bk-in").value, ex, state.c.activeAccounts[0]?.id || "");
-          const fresh = items.filter((x) => !x.isDup);
-          for (const it of fresh) state.data.transactions.unshift({ id: uid("t"), date: it.date, type: it.type, amount: it.amount, accountId: it.accountId, category: it.category, note: it.note });
-          await persist(); close(); go("entries");
-          toast(`Added ${fresh.length} (${items.length - fresh.length} duplicates skipped).`, "ok");
+          close();
+          openBulkPreviewModal(items, "SMS Alerts");
         };
       });
   }
@@ -653,7 +850,14 @@
       (r, close) => { r.querySelector("#st-s").onclick = async () => {
         const amt = Number(r.querySelector("#st-a").value); if (!amt || amt <= 0) return;
         x.settledAmount = Number(x.settledAmount || 0) + amt; if (x.settledAmount >= Number(x.amount) - 0.01) x.settled = true;
-        state.data.transactions.unshift({ id: uid("t"), date: YFEngine.todayISO(), type: x.kind === "receivable" ? "rec_settle" : "pay_settle", amount: amt, accountId: r.querySelector("#st-acc").value, category: "Other", note: `${x.name} settlement` });
+        state.data.transactions.unshift({
+          id: uid("t"), date: YFEngine.todayISO(),
+          type: x.kind === "receivable" ? "rec_settle" : "pay_settle",
+          amount: amt, accountId: r.querySelector("#st-acc").value,
+          ledgerItemId: x.id,
+          category: x.kind === "receivable" ? "Pocket Money" : "Payable Settled",
+          note: `${x.name} (${x.kind === "receivable" ? "Receivable" : "Payable"} settled)`
+        });
         await persist(); close(); render(); toast("Settled!", "ok");
       }; });
   }
@@ -751,28 +955,34 @@
     };
     $("import-csv-file").onchange = (e) => {
       const f = e.target.files?.[0]; if (!f) return;
-      const r = new FileReader(); r.onload = async () => {
+      const r = new FileReader(); r.onload = () => {
         const raw = String(r.result || "");
         if (raw.startsWith("PK") && raw.includes("[Content_Types].xml")) { toast("Excel (.xlsx) detected! Save As → CSV (.csv) first.", "warn", 5500); return; }
         const p = YFEngine.parseCSV(raw); if (!p.headers.length) { toast("CSV is empty.", "warn"); return; }
         const ex = new Set(state.data.transactions.map((t) => YFEngine.fingerprint(t)));
         const iD = p.headers.findIndex((h) => /date/i.test(h)), iN = p.headers.findIndex((h) => /desc|note|narr|partic/i.test(h));
         const iDr = p.headers.findIndex((h) => /debit|withdraw|dr/i.test(h)), iCr = p.headers.findIndex((h) => /credit|deposit|cr/i.test(h)), iA = p.headers.findIndex((h) => /amt|amount/i.test(h));
-        let added = 0, dups = 0;
+        const seen = new Set(ex), items = [];
         for (const row of p.rows) {
           const num = (v) => Math.abs(Number(String(v || "").replace(/[₹$,\s]/g, "")) || 0);
-          let amt = 0, type = "out";
-          if (iDr >= 0 && num(row[iDr]) > 0) { amt = num(row[iDr]); type = "out"; }
-          else if (iCr >= 0 && num(row[iCr]) > 0) { amt = num(row[iCr]); type = "in"; }
-          else if (iA >= 0) { const v = Number(String(row[iA] || "").replace(/[₹$,\s]/g, "")) || 0; amt = Math.abs(v); type = v >= 0 ? "in" : "out"; }
+          let amt = 0, type = "out", reason = "";
+          if (iDr >= 0 && num(row[iDr]) > 0) { amt = num(row[iDr]); type = "out"; reason = "Debit column"; }
+          else if (iCr >= 0 && num(row[iCr]) > 0) { amt = num(row[iCr]); type = "in"; reason = "Credit column"; }
+          else if (iA >= 0) {
+            const v = Number(String(row[iA] || "").replace(/[₹$,\s]/g, "")) || 0;
+            amt = Math.abs(v);
+            const noteTxt = iN >= 0 ? row[iN] : "";
+            const dir = YFEngine.detectDirection(noteTxt);
+            type = v < 0 ? "out" : dir.type;
+            reason = v < 0 ? "Negative amount" : dir.reason;
+          }
           if (!amt) continue;
           const note = (iN >= 0 ? row[iN] : "Imported").slice(0, 50);
-          const item = { date: YFEngine.normalizeDate(iD >= 0 ? row[iD] : ""), amount: amt, note };
-          const fp = YFEngine.fingerprint(item); if (ex.has(fp)) { dups++; continue; } ex.add(fp);
-          state.data.transactions.unshift({ id: uid("t"), ...item, type, accountId: state.c.activeAccounts[0]?.id || "", category: YFEngine.guessCategory(note) });
-          added++;
+          const item = { date: YFEngine.normalizeDate(iD >= 0 ? row[iD] : ""), amount: amt, note, type, reason, warn: false, accountId: state.c.activeAccounts[0]?.id || "", category: YFEngine.guessCategory(note) };
+          const fp = YFEngine.fingerprint(item); item.isDup = seen.has(fp); item.selected = !item.isDup; seen.add(fp);
+          items.push(item);
         }
-        await persist(); go("entries"); toast(`Imported ${added} (${dups} duplicates skipped).`, "ok");
+        openBulkPreviewModal(items, f.name);
       }; r.readAsText(f); e.target.value = "";
     };
 

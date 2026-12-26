@@ -85,9 +85,18 @@ window.YFEngine = (() => {
         if (accMap.has(t.accountId)) accMap.get(t.accountId).balance -= amt;
         if (accMap.has(t.toAccountId)) accMap.get(t.toAccountId).balance += amt;
       } else if (t.type === "rec_settle") {
+        // Cash-basis: Receivable settled adds to account balance AND Money In
         if (accMap.has(t.accountId)) accMap.get(t.accountId).balance += amt;
+        if (ym === curM) monthIn += amt;
+        if (trendMap.has(ym)) trendMap.get(ym).in += amt;
       } else if (t.type === "pay_settle") {
+        // Cash-basis: Payable settled deducts from account balance AND adds to Money Out
         if (accMap.has(t.accountId)) accMap.get(t.accountId).balance -= amt;
+        if (ym === curM) {
+          monthOut += amt;
+          catMap.set(t.category || "Payable Settled", (catMap.get(t.category || "Payable Settled") || 0) + amt);
+        } else if (ym === prevM) prevMonthOut += amt;
+        if (trendMap.has(ym)) trendMap.get(ym).out += amt;
       }
     }
 
@@ -140,20 +149,92 @@ window.YFEngine = (() => {
     };
   }
 
+  /* Strict Debit vs. Credit Direction Classifier (zero inversion!) */
+  const DEBIT_RE = /\b(debited|debit|spent|paid|sent|withdrawn|withdraw|auto[\s-]?debit|purchase|pos|dr\.?)\b|upi\/.*?\bto\s+/i;
+  const CREDIT_RE = /\b(credited|credit|received|deposited|deposit|refund|cashback|reversed|reversal|salary|stipend|cr\.?)\b/i;
+
+  function detectDirection(line) {
+    const s = String(line || "");
+    // Explicit refund / cashback / reversal ALWAYS means Money In
+    if (/\b(refund|cashback|reversed|reversal)\b/i.test(s)) return { type: "in", reason: "Refund/Cashback" };
+
+    const drMatch = s.match(DEBIT_RE);
+    const crMatch = s.match(CREDIT_RE);
+
+    if (drMatch && !crMatch) return { type: "out", reason: `Debit (${drMatch[0].trim()})` };
+    if (crMatch && !drMatch) return { type: "in", reason: `Credit (${crMatch[0].trim()})` };
+
+    if (drMatch && crMatch) {
+      // Classic Indian bank UPI SMS: "A/c XX123 debited for Rs 500; merchant credited..."
+      // Whatever happens FIRST relative to your account wins!
+      if (drMatch.index <= crMatch.index) return { type: "out", reason: `Debit first (${drMatch[0].trim()})` };
+      return { type: "in", reason: `Credit first (${crMatch[0].trim()})` };
+    }
+    return { type: "out", reason: "Default (please verify)", warn: true };
+  }
+
   function parseBulkSMS(raw, existingSet, defaultAccId) {
-    const chunks = String(raw || "").split(/\n{2,}|\n(?=(?:Dear|Rs\.?|INR|₹|Credited|Debited|UPI|Sent|Received))/i).map((s) => s.trim()).filter((s) => s.length > 6);
+    const chunks = String(raw || "")
+      .split(/\n{2,}|\n(?=(?:Dear|Your|A\/c|Acct|Rs\.?|INR|₹|Credited|Debited|UPI|Sent|Received))/i)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 6);
     const seen = new Set(existingSet || []), out = [];
     for (const line of chunks) {
       const am = line.match(/(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i);
       if (!am) continue;
       const amount = Number(am[1].replace(/,/g, "")); if (!amount || amount <= 0) continue;
-      const isIn = /\b(credited|received|deposited|refund|cashback|salary|stipend|cr)\b/i.test(line);
+      const dir = detectDirection(line);
       const dm = line.match(/(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}|\d{1,2}[-\s/](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-\s/,]*\d{2,4}?)/i);
-      const mm = line.match(/\b(?:at|to|from)\s+([A-Za-z0-9 &*._'-]{2,32}?)(?=\s+(?:on|via|ref|utr|bal|for|\.|$))/i);
-      const item = { date: dm ? normalizeDate(dm[1]) : todayISO(), type: isIn ? "in" : "out", amount, note: (mm ? mm[1] : line.slice(0, 36)).trim(), category: guessCategory(line), accountId: defaultAccId };
-      const fp = fingerprint(item); item.isDup = seen.has(fp); seen.add(fp); out.push(item);
+      const mm = line.match(/\b(?:at|to|from)\s+([A-Za-z0-9 &*._'@-]{2,36}?)(?=\s+(?:on|via|ref|utr|bal|for|upi|;|\.|$))/i);
+      const item = {
+        date: dm ? normalizeDate(dm[1]) : todayISO(),
+        type: dir.type,
+        reason: dir.reason,
+        warn: !!dir.warn,
+        amount,
+        note: (mm ? mm[1] : line.slice(0, 38)).trim(),
+        category: dir.type === "in" ? (/\b(refund|cashback|reversed)\b/i.test(line) ? "Refunds" : "Pocket Money") : guessCategory(line),
+        accountId: defaultAccId
+      };
+      const fp = fingerprint(item);
+      item.isDup = seen.has(fp);
+      item.selected = !item.isDup;
+      seen.add(fp);
+      out.push(item);
     }
     return out;
+  }
+
+  /* 6 Built-in Tricky UPI / Bank SMS Regression Test Cases */
+  const SMS_TEST_CASES = [
+    { name: "UPI Debit with Ref", text: "A/c XX123 debited for Rs 450.00; UPI Ref 612345 to Zomato on 26-12-2026", expect: "out" },
+    { name: "Bank Debit + Receiver Credited", text: "Your A/c XX456 debited by INR 1,200.00 on 25-12-26 and merchant credited via UPI", expect: "out" },
+    { name: "POS Purchase", text: "Spent Rs.899 via POS at Amazon on 24-12-2026", expect: "out" },
+    { name: "Salary / Family Credit", text: "Dear Customer, Rs.12,000.00 credited to A/c XX123 from Family on 20-12-2026", expect: "in" },
+    { name: "Refund / Reversal", text: "INR 349.00 refund credited to your bank A/c XX123 for reversed order", expect: "in" },
+    { name: "ATM Withdrawal", text: "Rs 2,000 withdrawn from ATM at Main Rd on 22-12-2026", expect: "out" }
+  ];
+
+  function runParserSelfTest() {
+    return SMS_TEST_CASES.map((tc) => {
+      const dir = detectDirection(tc.text);
+      return { name: tc.name, expect: tc.expect, got: dir.type, reason: dir.reason, passed: dir.type === tc.expect };
+    });
+  }
+
+  function runHealthCheck(data) {
+    const accIds = new Set((data.accounts || []).map((a) => a.id));
+    const issues = [];
+    const orphans = (data.transactions || []).filter((t) => t.accountId && !accIds.has(t.accountId));
+    if (orphans.length) issues.push(`${orphans.length} entry/entries point to a missing account.`);
+    const badAmts = (data.transactions || []).filter((t) => !Number.isFinite(Number(t.amount)) || Number(t.amount) <= 0);
+    if (badAmts.length) issues.push(`${badAmts.length} entry/entries have invalid/zero amounts.`);
+    const badLedger = (data.ledgerItems || []).filter((x) => {
+      const a = Number(x.amount) || 0, s = Number(x.settledAmount) || 0;
+      return (s >= a - 0.01 && !x.settled) || (s < a - 0.01 && x.settled) || s < 0 || s > a + 0.01;
+    });
+    if (badLedger.length) issues.push(`${badLedger.length} Receivable/Payable entry has mismatched settlement status.`);
+    return { ok: issues.length === 0, issues };
   }
 
   function parseCSV(text) {
@@ -170,5 +251,5 @@ window.YFEngine = (() => {
     return rows.length ? { headers: rows[0], rows: rows.slice(1) } : { headers: [], rows: [] };
   }
 
-  return { DEFAULT_CATS, dateISO, todayISO, yesterdayISO, parseDate, daysBetween, guessCategory, normalizeDate, fingerprint, compute, parseBulkSMS, parseCSV };
+  return { DEFAULT_CATS, dateISO, todayISO, yesterdayISO, parseDate, daysBetween, guessCategory, normalizeDate, fingerprint, compute, detectDirection, parseBulkSMS, runParserSelfTest, runHealthCheck, parseCSV };
 })();
