@@ -909,13 +909,31 @@
       const pin = $("auth-pin").value.trim();
       try {
         if (!state.hasVault) {
+          const mobile = YFVault.normMobile($("auth-mobile").value);
+          // If an existing vault already belongs to this mobile ID, UNLOCK it instead of creating a new one!
+          const realHasVault = await YFVault.hasVault();
+          const realMeta = await YFVault.getMeta();
+          if (realHasVault && realMeta && YFVault.normMobile(realMeta.mobile) === mobile) {
+            const data = await YFVault.unlock(mobile, pin);
+            await onUnlock(data, mobile);
+            toast("Welcome back! Opened your existing account.", "ok");
+            return;
+          }
           if (pin !== $("auth-pin2").value.trim()) throw new Error("Both PINs must match.");
-          const data = emptyData(), res = await YFVault.setup({ mobile: $("auth-mobile").value, pin, data });
+          if (realHasVault && !confirm("This browser already has saved data for another Mobile ID. Replace it with a brand-new empty vault?")) return;
+          const data = emptyData(), res = await YFVault.setup({ mobile, pin, data, allowOverwrite: realHasVault });
           await onUnlock(data, res.mobile); showRecovery(res.recoveryCode);
         } else {
           await onUnlock(await YFVault.unlock(state.savedMobile, pin), state.savedMobile);
         }
-      } catch (e) { err.textContent = e.message; err.classList.remove("hidden"); }
+      } catch (e) {
+        if (e.message === "EXISTING_MOBILE") {
+          err.textContent = "This Mobile Number already exists on this device. Please enter your existing PIN to unlock.";
+        } else {
+          err.textContent = e.message;
+        }
+        err.classList.remove("hidden");
+      }
     };
     $("auth-bio").onclick = async () => {
       try { await onUnlock(await YFVault.unlockBiometric(), state.savedMobile); }

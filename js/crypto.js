@@ -79,21 +79,44 @@ window.YFVault = (() => {
     return `YF-${r.slice(0,4)}-${r.slice(4,8)}-${r.slice(8,12)}`;
   }
 
+  function normMobile(raw) {
+    let m = String(raw || "").replace(/\D/g, "");
+    if (m.length === 12 && m.startsWith("91")) m = m.slice(2);
+    return m;
+  }
+
   return {
-    getMeta: () => get(K_META),
+    normMobile,
+    getMeta: async () => {
+      const meta = await get(K_META);
+      if (meta && meta.mobile) return meta;
+      const ls = localStorage.getItem("yf_saved_mobile");
+      return ls ? { mobile: ls } : null;
+    },
     hasVault: async () => !!(await get(K_DATA)),
     isUnlocked: () => !!_key && _active,
 
-    async setup({ mobile, pin, data }) {
-      const m = String(mobile || "").replace(/\D/g, "");
+    async setup({ mobile, pin, data, allowOverwrite = false }) {
+      const m = normMobile(mobile);
       if (m.length < 8) throw new Error("Enter a valid Mobile Number (User ID).");
       if (!/^\d{4,6}$/.test(String(pin))) throw new Error("PIN must be 4 to 6 digits.");
+
+      // Guard: NEVER silently overwrite an existing vault for the same Mobile Number!
+      if (!allowOverwrite) {
+        const existingMeta = await get(K_META);
+        const existingData = await get(K_DATA);
+        if (existingData && existingMeta && normMobile(existingMeta.mobile) === m) {
+          throw new Error("EXISTING_MOBILE");
+        }
+      }
+
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const key = await derive(`${m}:${pin}`, salt);
       const { iv, ct } = await enc(data, key);
       const now = new Date().toISOString();
       await put({ id: K_DATA, salt: b64(salt), iv, ct, iter: ITER, updatedAt: now });
       await put({ id: K_META, mobile: m, updatedAt: now });
+      try { localStorage.setItem("yf_saved_mobile", m); } catch {}
 
       const code = makeCode();
       const rs = crypto.getRandomValues(new Uint8Array(16));
@@ -106,7 +129,7 @@ window.YFVault = (() => {
     },
 
     async unlock(mobile, pin) {
-      const m = String(mobile || "").replace(/\D/g, "");
+      const m = normMobile(mobile);
       const rec = await get(K_DATA);
       if (!rec) throw new Error("No YashFin OS vault found on this device.");
       const salt = fromB64(rec.salt);
@@ -114,6 +137,7 @@ window.YFVault = (() => {
       try {
         const data = await dec(rec.iv, rec.ct, key);
         _key = key; _salt = salt; _active = true;
+        try { localStorage.setItem("yf_saved_mobile", m); } catch {}
         return data;
       } catch { throw new Error("Wrong PIN. Please try again."); }
     },
@@ -134,7 +158,7 @@ window.YFVault = (() => {
       let oldPin;
       try { oldPin = (await dec(wrap.iv, wrap.ct, rk)).pin; } catch { throw new Error("Invalid recovery code."); }
       const data = await this.unlock(meta.mobile, oldPin);
-      const res = await this.setup({ mobile: meta.mobile, pin: newPin, data });
+      const res = await this.setup({ mobile: meta.mobile, pin: newPin, data, allowOverwrite: true });
       return { data, newRecoveryCode: res.recoveryCode };
     },
 
@@ -223,6 +247,6 @@ window.YFVault = (() => {
     },
 
     lock() { _key = null; _salt = null; _active = false; },
-    async wipe() { this.lock(); await clear(); }
+    async wipe() { this.lock(); await clear(); try { localStorage.removeItem("yf_saved_mobile"); } catch {} }
   };
 })();
