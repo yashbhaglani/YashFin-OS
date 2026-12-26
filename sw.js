@@ -1,5 +1,5 @@
 /* YashFin OS Offline Service Worker */
-const CACHE = "yashfin-os-v1";
+const CACHE = "yashfin-os-v2";
 const ASSETS = [
   "./",
   "./index.html",
